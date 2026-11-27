@@ -82,12 +82,17 @@ RULES = [
      'lt', 20, '15m', 'warning', 'OK', 'Error',
      'Estimated SOC {{ printf "%.0f" $values.B.Value }}% (below 20%).'),
 
-    ('solarpi-soc-register-disagrees', 'Solar SOC Register Disagrees',
-     f'abs(battery_soc_hw{{{J}}} - battery_soc{{{J}}}) '
+    # One-directional: the voltage-driven register reads high (94-100 %) all
+    # night and on every sunrise while the estimate tracks the controller's own
+    # Ah counters, so "register above estimate" is the register's normal error.
+    # Only the estimate sitting well ABOVE the register is worth a look: it
+    # could mean the estimate is over-optimistic (the dangerous direction).
+    ('solarpi-soc-register-disagrees', 'Solar SOC Estimate Above Register',
+     f'(battery_soc{{{J}}} - battery_soc_hw{{{J}}}) '
      f'and on(instance) (battery_soc_confidence{{{J}}} >= 0.5)',
      'gt', 30, '1h', 'info', 'OK', 'Error',
-     'The controller SOC register differs from the estimate by '
-     '{{ printf "%.0f" $values.B.Value }} points; do not trust the register.'),
+     'The SOC estimate is {{ printf "%.0f" $values.B.Value }} points above the controller '
+     'register; check the estimate against rest voltage and the Ah counters.'),
 
     ('solarpi-over-discharge', 'Solar Battery Over-discharge',
      f'max_over_time(total_battery_over_discharges{{{J}}}[1h]) '
