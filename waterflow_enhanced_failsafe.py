@@ -38,7 +38,10 @@ import threading
 import traceback
 from collections import deque
 from datetime import datetime, timedelta
+import logging
 
+import load_shedding
+import pump_test
 from monitor_common import (
     AlertManager,
     send_email,
@@ -56,19 +59,15 @@ from monitor_common import (
 # ============================================================================
 
 _CONFIG_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'config.json')
-load_config(_CONFIG_PATH)
+load_config(_CONFIG_PATH, required=True)
 validate_config()
 
 # ============================================================================
 # MAINTENANCE CONTROLS - INDIVIDUAL SUBSYSTEM DISABLE FLAGS
 # ============================================================================
-# Set any of these to True to disable specific functions during maintenance:
-
-DISABLE_EMAILS       = get_config('waterflow.maintenance.disable_emails',       False)
-DISABLE_PUMP_TESTING = get_config('waterflow.maintenance.disable_pump_testing',  False)
-DISABLE_FLOW_ALERTS  = get_config('waterflow.maintenance.disable_flow_alerts',   False)
-DISABLE_AERATOR      = get_config('waterflow.maintenance.disable_aerator',       False)
-DISABLE_FAN          = get_config('waterflow.maintenance.disable_fan',           False)
+# DISABLE_EMAILS, DISABLE_PUMP_TESTING, DISABLE_FLOW_ALERTS, DISABLE_AERATOR and
+# DISABLE_FAN come from waterflow.maintenance in config.json. They are loaded in
+# _load_thresholds() below, so a SIGHUP applies a change without a restart.
 # ============================================================================
 
 # ============================================================================
@@ -76,7 +75,7 @@ DISABLE_FAN          = get_config('waterflow.maintenance.disable_fan',          
 # ============================================================================
 
 MAIN_PUMP_TERMINAL   = get_config('waterflow.relay.main_pump_terminal',   'NC')
-BACKUP_PUMP_TERMINAL = get_config('waterflow.relay.backup_pump_terminal', 'NO')
+BACKUP_PUMP_TERMINAL = get_config('waterflow.relay.backup_pump_terminal', 'NC')
 AERATION_TERMINAL    = get_config('waterflow.relay.aeration_terminal',    'NO')
 FAN_TERMINAL         = get_config('waterflow.relay.fan_terminal',         'NC')
 RELAY_BOARD_ACTIVE_LOW = get_config('waterflow.relay.active_low_board',   True)
@@ -91,25 +90,18 @@ FAN_CONTROL_GPIO        = get_config('waterflow.gpio.fan_control',        25)
 
 # Brushless PWM Configuration for main pump (MOSFET switch module)
 # Single PWM GPIO drives the MOSFET gate; the motor handles its own commutation.
-MAIN_PUMP_PWM_ENABLED  = get_config('waterflow.main_pump_brushless_pwm.enabled',              False)
+MAIN_PUMP_PWM_ENABLED  = get_config('waterflow.main_pump_brushless_pwm.enabled',              True)
 MAIN_PUMP_PWM_GPIO     = get_config('waterflow.main_pump_brushless_pwm.pwm_gpio',             12)
 MAIN_PUMP_PWM_FREQ     = get_config('waterflow.main_pump_brushless_pwm.frequency_hz',         1000)
-MAIN_PUMP_DEFAULT_DUTY = get_config('waterflow.main_pump_brushless_pwm.default_duty_cycle_pct', 100)
-MAIN_PUMP_MIN_DUTY     = get_config('waterflow.main_pump_brushless_pwm.min_duty_cycle_pct',   0)
+MAIN_PUMP_DEFAULT_DUTY = get_config('waterflow.main_pump_brushless_pwm.default_duty_cycle_pct', 70)
+MAIN_PUMP_MIN_DUTY     = get_config('waterflow.main_pump_brushless_pwm.min_duty_cycle_pct',   50)
 
-# Flow Sensor Configuration
-FLOW_CALIBRATION_FACTOR  = get_config('waterflow.flow.calibration_factor',           7.5)
-FLOW_MEASUREMENT_DURATION = get_config('waterflow.flow.measurement_duration_seconds', 10)
-MIN_FLOW_THRESHOLD       = get_config('waterflow.flow.min_flow_threshold_lpm',        0.25)
-FLOW_WARNING_DELAY       = get_config('waterflow.flow.warning_delay_seconds',         600)
-FLOW_IMBALANCE_THRESHOLD = get_config('waterflow.flow.imbalance_threshold_lpm',       0.5)
-FLOW_IMBALANCE_PCT       = get_config('waterflow.flow.imbalance_threshold_pct',        30)
-FLOW_IMBALANCE_DURATION  = get_config('waterflow.flow.imbalance_duration_seconds',    600)
-FLOW_HISTORY_SIZE        = get_config('waterflow.flow.history_size',                  5)
-AERATOR_FLOW_SUPPRESS    = get_config('waterflow.flow.aerator_flow_suppress_seconds',  30)
+# Flow sensor settings (waterflow.flow) are loaded in _load_thresholds() below.
 
 # Main Loop Timing
 MAIN_LOOP_INTERVAL = 1  # seconds (non-blocking architecture)
+ENV_INTERVAL = 30       # seconds between sensor reads / fan control / temperature alerts
+PROM_INTERVAL = 10      # seconds between Prometheus file writes
 
 # Temperature Sensor Paths
 DS18B20_BASE_DIR    = '/sys/bus/w1/devices/'
@@ -123,10 +115,43 @@ DS18B20_SENSOR_MAP = get_config('waterflow.temperature.sensor_map', {})
 
 # BME280 I2C Configuration
 BME280_I2C_ADDRESS = get_config('waterflow.bme280.i2c_address', 0x76)
+BME280_I2C_DEVICE = '/dev/i2c-1'
+# At boot udev hands /dev/i2c-1 to the i2c group a few seconds after this
+# service can start; the startup self-test (after GPIO setup, before the main
+# loop) waits up to this long.
+BME280_PERMISSION_WAIT_SECONDS = get_config('waterflow.bme280.permission_wait_seconds', 30)
 
 # ============================================================================
 # THRESHOLD LOADING (reloaded on SIGHUP)
 # ============================================================================
+
+def _load_pump_test_config():
+    """Backup pump test settings (waterflow.pump_test) merged over pump_test.DEFAULTS."""
+    raw = dict(get_config('waterflow.pump_test', {}) or {})
+    if raw.get('min_soc_pct') is None:
+        # Older configs only have this limit, under battery_load_shedding
+        raw['min_soc_pct'] = get_config('waterflow.battery_load_shedding.skip_pump_test_below_pct', None)
+    cfg = pump_test.config(raw)
+    window = cfg['test_window_hours']
+    valid = (isinstance(window, (list, tuple)) and len(window) == 2
+             and all(isinstance(h, int) and not isinstance(h, bool) for h in window)
+             and 0 <= window[0] < window[1] <= 24)
+    if not valid:
+        default = list(pump_test.DEFAULTS['test_window_hours'])
+        logging.error(f"waterflow.pump_test.test_window_hours={window!r} is not [start_hour, end_hour] "
+                      f"with 0 <= start < end <= 24; using {default}")
+        cfg['test_window_hours'] = default
+    return cfg
+
+
+def _positive_factor(key, default):
+    """A flow calibration factor from config; `default` if missing or unusable."""
+    value = get_config(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        logging.error("%s=%r is not a positive number; using %s", key, value, default)
+        return default
+    return value
+
 
 def _load_thresholds():
     """Load/reload all config-driven thresholds into module globals."""
@@ -137,16 +162,17 @@ def _load_thresholds():
     global FAN_TEMP_ON_C, FAN_TEMP_OFF_C, FAN_TEMP_FORCE_ON_C
     global FAN_HUMIDITY_ON, FAN_HUMIDITY_OFF, FAN_MIN_TOGGLE_INTERVAL
     global SMART_COOLING_MIN_C, SMART_HEATING_MAX_C
-    global HUMIDITY_WARNING, HUMIDITY_CRITICAL, HUMIDITY_EMERGENCY
-    global BATTERY_THRESHOLD_DISABLE, BATTERY_THRESHOLD_REDUCE, BATTERY_THRESHOLD_NORMAL
-    global BATTERY_SKIP_PUMP_TEST_BELOW
+    global HUMIDITY_WARNING, HUMIDITY_EMERGENCY
+    global BATTERY_THRESHOLD_DISABLE, BATTERY_THRESHOLD_REDUCE
+    global BATTERY_TIER_HYSTERESIS, MAIN_PUMP_LOW_SOC_CFG
+    global PUMP_TEST_CFG
     global AERATION_ON_DURATION, AERATION_OFF_DURATION
     global AERATION_ON_DURATION_REDUCED, AERATION_OFF_DURATION_REDUCED
     global AERATION_TIER_HOT_ON, AERATION_TIER_HOT_OFF
     global AERATION_TIER_WARM_ON, AERATION_TIER_WARM_OFF
     global AERATION_TIER_MODERATE_ON, AERATION_TIER_MODERATE_OFF
     global AERATION_TIER_COOL_ON, AERATION_TIER_COOL_OFF
-    global PUMP_TEST_INTERVAL, PUMP_TEST_DURATION
+    global PUMP_TEST_DURATION
     global PUMP_CYCLE_PAUSE, PUMP_RECOVERY_WAIT, PUMP_CYCLE_MAX_ATTEMPTS
     global BATTERY_DATA_FILE, BATTERY_DATA_TIMEOUT, BATTERY_DATA_BOOT_GRACE
     global MAIN_PUMP_TARGET_FLOW, MAIN_PUMP_FLOW_KP, MAIN_PUMP_FLOW_DEADBAND, MAIN_PUMP_FLOW_MAX_STEP
@@ -155,7 +181,36 @@ def _load_thresholds():
     global MAX_HUMIDITY_PCT, MIN_HUMIDITY_PCT
     global MAX_PRESSURE_HPA, MIN_PRESSURE_HPA
     global MAX_FLOW_LPM, MAX_SPIKE_MULTIPLIER
-    global FLOW_IMBALANCE_PCT
+    global FLOW_IMBALANCE_PCT, FLOW_IMBALANCE_THRESHOLD, FLOW_IMBALANCE_DURATION
+    global FLOW_CALIBRATION_FACTOR, FLOW_MEASUREMENT_DURATION, MIN_FLOW_THRESHOLD
+    global FLOW_CALIBRATION_FACTOR_INLET, FLOW_CALIBRATION_FACTOR_OUTLET
+    global FLOW_WARNING_DELAY, FLOW_HISTORY_SIZE, AERATOR_FLOW_SUPPRESS, FLOW_TREND_DROP_PCT
+    global DISABLE_EMAILS, DISABLE_PUMP_TESTING, DISABLE_FLOW_ALERTS, DISABLE_AERATOR, DISABLE_FAN
+
+    # Maintenance flags
+    DISABLE_EMAILS       = bool(get_config('waterflow.maintenance.disable_emails',       False))
+    DISABLE_PUMP_TESTING = bool(get_config('waterflow.maintenance.disable_pump_testing', False))
+    DISABLE_FLOW_ALERTS  = bool(get_config('waterflow.maintenance.disable_flow_alerts',  False))
+    DISABLE_AERATOR      = bool(get_config('waterflow.maintenance.disable_aerator',      False))
+    DISABLE_FAN          = bool(get_config('waterflow.maintenance.disable_fan',          False))
+
+    # Flow sensor
+    # Pulses per second per L/min. The shared value applies to both sensors
+    # unless a per-sensor value is set (they rarely match: see README).
+    FLOW_CALIBRATION_FACTOR   = _positive_factor('waterflow.flow.calibration_factor', 7.5)
+    FLOW_CALIBRATION_FACTOR_INLET  = _positive_factor(
+        'waterflow.flow.calibration_factor_inlet',  FLOW_CALIBRATION_FACTOR)
+    FLOW_CALIBRATION_FACTOR_OUTLET = _positive_factor(
+        'waterflow.flow.calibration_factor_outlet', FLOW_CALIBRATION_FACTOR)
+    FLOW_MEASUREMENT_DURATION = get_config('waterflow.flow.measurement_duration_seconds',  10)
+    MIN_FLOW_THRESHOLD        = get_config('waterflow.flow.min_flow_threshold_lpm',        0.25)
+    FLOW_WARNING_DELAY        = get_config('waterflow.flow.warning_delay_seconds',         600)
+    FLOW_IMBALANCE_THRESHOLD  = get_config('waterflow.flow.imbalance_threshold_lpm',       0.8)
+    FLOW_IMBALANCE_PCT        = get_config('waterflow.flow.imbalance_threshold_pct',       65)
+    FLOW_IMBALANCE_DURATION   = get_config('waterflow.flow.imbalance_duration_seconds',    1800)
+    FLOW_HISTORY_SIZE         = get_config('waterflow.flow.history_size',                  5)
+    AERATOR_FLOW_SUPPRESS     = get_config('waterflow.flow.aerator_flow_suppress_seconds', 30)
+    FLOW_TREND_DROP_PCT       = get_config('waterflow.flow.trend_drop_pct',                0.20)
 
     # Temperature thresholds (all in degC internally)
     NFT_RETURN_EXTREME_TEMP_C             = get_config('waterflow.temperature.nft_extreme_temp_c',                29.4)
@@ -169,9 +224,9 @@ def _load_thresholds():
     WATER_TEMP_MODERATE_C                 = get_config('waterflow.temperature.water_temp_moderate_c',             20.0)
 
     # Fan thresholds (degC)
-    FAN_TEMP_ON_C         = get_config('waterflow.fan.temp_on_c',                 35.0)
-    FAN_TEMP_OFF_C        = get_config('waterflow.fan.temp_off_c',                29.4)
-    FAN_TEMP_FORCE_ON_C   = get_config('waterflow.fan.temp_force_on_c',           43.3)
+    FAN_TEMP_ON_C         = get_config('waterflow.fan.temp_on_c',                 26.7)
+    FAN_TEMP_OFF_C        = get_config('waterflow.fan.temp_off_c',                23.9)
+    FAN_TEMP_FORCE_ON_C   = get_config('waterflow.fan.temp_force_on_c',           35.0)
     FAN_HUMIDITY_ON       = get_config('waterflow.fan.humidity_on_pct',            80)
     FAN_HUMIDITY_OFF      = get_config('waterflow.fan.humidity_off_pct',           70)
     FAN_MIN_TOGGLE_INTERVAL = get_config('waterflow.fan.min_toggle_interval_seconds', 120)
@@ -180,14 +235,15 @@ def _load_thresholds():
 
     # Humidity alerts
     HUMIDITY_WARNING  = get_config('waterflow.humidity_alerts.warning_pct',   80)
-    HUMIDITY_CRITICAL = get_config('waterflow.humidity_alerts.critical_pct',  85)
     HUMIDITY_EMERGENCY = get_config('waterflow.humidity_alerts.emergency_pct', 90)
 
     # Battery load shedding
     BATTERY_THRESHOLD_DISABLE      = get_config('waterflow.battery_load_shedding.disable_threshold_pct', 30)
     BATTERY_THRESHOLD_REDUCE       = get_config('waterflow.battery_load_shedding.reduce_threshold_pct',  50)
-    BATTERY_THRESHOLD_NORMAL       = get_config('waterflow.battery_load_shedding.normal_threshold_pct',  70)
-    BATTERY_SKIP_PUMP_TEST_BELOW   = get_config('waterflow.battery_load_shedding.skip_pump_test_below_pct', 50)
+    BATTERY_TIER_HYSTERESIS        = get_config('waterflow.battery_load_shedding.tier_hysteresis_pct', 2)
+
+    # Main pump low-SOC power saving (both tiers disabled by default)
+    MAIN_PUMP_LOW_SOC_CFG = load_shedding.pump_config(get_config('waterflow.main_pump_low_soc', {}))
 
     # Aeration timing
     AERATION_ON_DURATION         = get_config('waterflow.aeration.on_duration_seconds',          360)
@@ -206,7 +262,7 @@ def _load_thresholds():
     AERATION_TIER_COOL_OFF     = get_config('waterflow.aeration.temp_tiers.cool_off_seconds',    2160)
 
     # Pump testing
-    PUMP_TEST_INTERVAL    = get_config('waterflow.pump.test_interval_seconds',   172800)
+    PUMP_TEST_CFG         = _load_pump_test_config()   # schedule and grading (pump_test.py)
     PUMP_TEST_DURATION    = get_config('waterflow.pump.test_duration_seconds',       60)
     PUMP_CYCLE_PAUSE      = get_config('waterflow.pump.cycle_pause_seconds',          5)
     PUMP_RECOVERY_WAIT    = get_config('waterflow.pump.recovery_wait_seconds',       90)
@@ -222,20 +278,18 @@ def _load_thresholds():
     EMAIL_REMINDER_HOURS   = get_config('alerts.email_reminder_hours',   12)
 
     # Sensor validation bounds
-    MAX_TEMP_C           = get_config('waterflow.thresholds.max_temp_c',           80.0)
-    MIN_TEMP_C           = get_config('waterflow.thresholds.min_temp_c',          -40.0)
-    MAX_HUMIDITY_PCT     = get_config('waterflow.thresholds.max_humidity_pct',    100.0)
+    MAX_TEMP_C           = get_config('waterflow.thresholds.max_temp_c',           60.0)
+    MIN_TEMP_C           = get_config('waterflow.thresholds.min_temp_c',          -20.0)
+    MAX_HUMIDITY_PCT     = get_config('waterflow.thresholds.max_humidity_pct',    95.0)
     MIN_HUMIDITY_PCT     = get_config('waterflow.thresholds.min_humidity_pct',      0.0)
     MAX_PRESSURE_HPA     = get_config('waterflow.thresholds.max_pressure_hpa',   1084.0)
     MIN_PRESSURE_HPA     = get_config('waterflow.thresholds.min_pressure_hpa',    870.0)
-    MAX_FLOW_LPM         = get_config('waterflow.thresholds.max_flow_lpm',         10.0)
+    MAX_FLOW_LPM         = get_config('waterflow.thresholds.max_flow_lpm',         30.0)
     MAX_SPIKE_MULTIPLIER = get_config('waterflow.thresholds.max_spike_multiplier',  5.0)
-
-    FLOW_IMBALANCE_PCT   = get_config('waterflow.flow.imbalance_threshold_pct',     30)
 
     # Closed-loop flow rate control (0 = disabled)
     MAIN_PUMP_TARGET_FLOW    = get_config('waterflow.main_pump_brushless_pwm.target_flow_lpm',    0.0)
-    MAIN_PUMP_FLOW_KP        = get_config('waterflow.main_pump_brushless_pwm.flow_control_kp',    5.0)
+    MAIN_PUMP_FLOW_KP        = get_config('waterflow.main_pump_brushless_pwm.flow_control_kp',    1.0)
     MAIN_PUMP_FLOW_DEADBAND  = get_config('waterflow.main_pump_brushless_pwm.flow_deadband_lpm',  0.1)
     MAIN_PUMP_FLOW_MAX_STEP  = get_config('waterflow.main_pump_brushless_pwm.flow_max_step_pct',  2.0)
 
@@ -246,7 +300,13 @@ PROM_OUTPUT_FILE = get_config('paths.waterflow_prom',        '/ramdisk/waterflow
 PROM_TEMP_FILE   = get_config('paths.waterflow_prom_tmp',    '/ramdisk/waterflow.prom.tmp')
 STATE_FILE       = get_config('paths.waterflow_alert_state', '/ramdisk/waterflow_alerts.json')
 PERSISTENT_STATE_FILE = get_config('paths.waterflow_persistent_state', '/var/lib/renogy/waterflow_state.json')
+# Failover flag and last pump test time. Separate from the two alert-state files
+# above (AlertManager owns those) and on persistent storage so it survives a reboot.
+PUMP_STATE_FILE  = get_config('paths.waterflow_pump_state',  '/var/lib/renogy/waterflow_pump_state.json')
 LOG_FILE_PATH    = get_config('paths.waterflow_log',         '/var/log/waterflow.log')
+BOOT_REASON_STATE_FILE = get_config('paths.boot_reason_state', '/var/lib/renogy/boot_reasons.json')
+# Written by clean-shutdown-marker.service during an orderly shutdown (systemd/)
+CLEAN_SHUTDOWN_MARKER = get_config('paths.clean_shutdown_marker', '/var/lib/renogy/clean_shutdown')
 
 # Daily summary hour
 DAILY_SUMMARY_HOUR = get_config('alerts.daily_summary_hour', 7)
@@ -262,8 +322,11 @@ TEMP_DIFF_TRACKING_ENABLED = True  # Track in Prometheus for analysis
 # LOGGING (ERROR LEVEL ONLY)
 # ============================================================================
 
-import logging
+# force=True: load_config()/validate_config() above already logged, which makes
+# logging install a default handler; without force this call would do nothing
+# and the log file would stay empty.
 logging.basicConfig(
+    force=True,
     level=logging.WARNING,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
@@ -271,6 +334,34 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
+
+# ============================================================================
+# CLOCK
+# ============================================================================
+
+def _now():
+    """Monotonic seconds, for every interval and timer in this file.
+
+    The Pi has no RTC: after a boot the wall clock is stale until NTP syncs and
+    then steps forward, which would cut timers short. time.time() is used only
+    for timestamps that are stored or exported (and for file mtimes).
+    """
+    return time.monotonic()
+
+
+_log_last = {}
+
+
+def _log_throttled(key, message, interval=300, level=logging.WARNING):
+    """Log message at most once per interval seconds for this key. The main
+    loop runs every second, so a condition that persists must not log (and
+    write to the SD card) on every pass."""
+    now = _now()
+    last = _log_last.get(key)
+    if last is None or now - last >= interval:
+        _log_last[key] = now
+        logging.log(level, message)
+
 
 # ============================================================================
 # RELAY CONTROL HELPER FUNCTIONS
@@ -359,6 +450,10 @@ flow_measurement_active = False
 flow_measurement_start_time = None
 count_inlet = 0
 count_outlet = 0
+_inlet_falling_time  = 0.0
+_outlet_falling_time = 0.0
+# Minimum pulse LOW duration to accept as real flow; rejects sub-ms EMI from 1kHz PWM
+PULSE_MIN_WIDTH_S = 0.010
 
 # Smoothed flow values (weighted moving average)
 smoothed_flow_inlet = 0.0
@@ -374,24 +469,39 @@ leak_alert_sent = False
 
 # Aeration state (start OFF, let control_aeration() turn it on based on schedule)
 aeration_state = False
-last_aeration_toggle = time.time()
+last_aeration_toggle = _now()
 aeration_mode = "normal"
 _aeration_soc_tier = None   # Track SOC tier to detect tier changes
+load_shed_tier = load_shedding.TIER_NORMAL   # 0 normal, 1 reduced, 2 disabled
+aeration_temp_tier = None   # hot / warm / moderate / cool, None without water sensor
+last_water_temp_c = None    # last water temperature seen by control_aeration
+
+# Main pump low-SOC control (see load_shedding.MainPumpLowSoc)
+pump_low_soc = load_shedding.MainPumpLowSoc()
+main_pump_planned_off = False      # True during a planned OFF window (cycling tier)
+main_pump_planned_restart = None   # time the pump came back from a planned OFF window
+_FLOW_ALERT_TYPES = ('low_flow', 'leak_detected', 'pump_recovery_failed',
+                     'backup_pump_failover', 'flow_degradation_trend')
 
 # Fan state (start OFF, let control_ventilation_fan() turn it on based on temperature)
 fan_running = False
-fan_last_toggle = time.time()
+fan_last_toggle = _now()
 
 # Battery state
 battery_soc = 100.0
+battery_soc_confidence = None    # SOC estimator confidence (0-1) from Renogy.prom
 renogy_controller_temp_c = None  # Controller temp from Renogy.prom (BME280 fallback)
 
-# Pump testing
-last_pump_test = 0
+# Pump testing and failover: schedule, last results and the failover flag
+# (see pump_test.py). load_state() replaces this at startup.
+pump_state = pump_test.new_state(time.time())
 
 # Pump recovery state
 recovery_attempted = False
 backup_pump_active = False
+
+# Closed-loop capacity tracking
+pump_at_max_duty_start_time = None
 
 # Prometheus metrics
 last_prometheus_write = 0
@@ -427,6 +537,134 @@ def _discover_and_cache_sensors():
         _ds18b20_sensor_cache = []
         _ds18b20_cache_valid = False
 
+# Pi 5V supply under-voltage alarm, read from the rpi_volt hwmon chip. Exported
+# here because node_exporter's hwmon collector is disabled (see install.sh).
+HWMON_BASE_DIR = '/sys/class/hwmon'
+_rpi_volt_alarm_path = None   # None = not looked up yet, '' = not present
+
+def read_pi_undervoltage():
+    """1 if the Pi's 5V supply is under-voltage now, 0 if not, None if unavailable."""
+    global _rpi_volt_alarm_path
+    if _rpi_volt_alarm_path is None:
+        _rpi_volt_alarm_path = ''
+        for d in sorted(glob.glob(os.path.join(HWMON_BASE_DIR, 'hwmon*'))):
+            try:
+                with open(os.path.join(d, 'name')) as f:
+                    if f.read().strip() == 'rpi_volt':
+                        _rpi_volt_alarm_path = os.path.join(d, 'in0_lcrit_alarm')
+                        break
+            except OSError:
+                continue
+    if not _rpi_volt_alarm_path:
+        return None
+    try:
+        with open(_rpi_volt_alarm_path) as f:
+            return 1 if int(f.read().strip()) else 0
+    except (OSError, ValueError):
+        return None
+
+# Why the Pi last booted. The BCM2835 reset register (set by the firmware for
+# the current boot only) tells a power-on from a watchdog-style reset; a
+# software reboot also sets the watchdog bit, so the marker file written by
+# clean-shutdown-marker.service separates orderly reboots from freezes.
+RESET_STATUS_FILE = '/proc/device-tree/chosen/bootloader/rsts'
+BOOT_ID_FILE = '/proc/sys/kernel/random/boot_id'
+RSTS_POWER_ON = 0x1000        # HADPOR
+RSTS_WATCHDOG_FULL = 0x20     # HADWRF (watchdog full reset; also used by reboot)
+BOOT_REASONS = ('power_loss', 'halt', 'reboot', 'watchdog', 'unknown')
+_boot_reason_state = None     # set once at startup by record_boot_reason()
+
+def classify_boot(rsts, clean_shutdown):
+    """Boot reason from the reset register and whether the last shutdown was orderly."""
+    if rsts is None:
+        return 'unknown'
+    if rsts & RSTS_POWER_ON:
+        return 'halt' if clean_shutdown else 'power_loss'
+    if rsts & RSTS_WATCHDOG_FULL:
+        return 'reboot' if clean_shutdown else 'watchdog'
+    return 'unknown'
+
+def _read_small(path, binary=False):
+    try:
+        with open(path, 'rb' if binary else 'r') as f:
+            return f.read() if binary else f.read().strip()
+    except OSError:
+        return None
+
+def read_reset_status():
+    data = _read_small(RESET_STATUS_FILE, binary=True)
+    return int.from_bytes(data[:4], 'big') if data and len(data) >= 4 else None
+
+def record_boot_reason():
+    """Count this boot once per boot_id in BOOT_REASON_STATE_FILE and return the state.
+
+    Service restarts within one boot are not counted again. The first run with
+    no state file only records the boot (its cause can't be known), so the
+    counts start at zero. One small write per boot; never raises."""
+    state = {'counts': {r: 0 for r in BOOT_REASONS}, 'boot_id': None,
+             'last_reason': 'unknown', 'rsts': None}
+    try:
+        try:
+            with open(BOOT_REASON_STATE_FILE) as f:
+                saved = json.load(f)
+            state['counts'].update({r: int(n) for r, n in saved.get('counts', {}).items()})
+            first_run = False
+            for k in ('boot_id', 'last_reason', 'rsts'):
+                state[k] = saved.get(k, state[k])
+        except FileNotFoundError:
+            first_run = True
+        except (OSError, ValueError, AttributeError) as e:
+            logging.warning(f"Boot reason state unreadable ({e}); starting the counts again")
+            first_run = True
+
+        boot_id = _read_small(BOOT_ID_FILE)
+        if not boot_id or boot_id == state['boot_id']:
+            return state                      # already counted (service restart)
+
+        previous_boot = state['boot_id']
+        rsts = read_reset_status()
+        marker = _read_small(CLEAN_SHUTDOWN_MARKER)
+        # The marker names the boot that shut down cleanly; it must be the
+        # boot we saw last, so a stale marker can't hide a later freeze.
+        clean = bool(marker) and marker != boot_id and (previous_boot is None or marker == previous_boot)
+        reason = 'unknown' if first_run else classify_boot(rsts, clean)
+        if not first_run:
+            state['counts'][reason] = state['counts'].get(reason, 0) + 1
+        state.update(boot_id=boot_id, last_reason=reason,
+                     rsts=None if rsts is None else f'0x{rsts:x}')
+
+        tmp = BOOT_REASON_STATE_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, BOOT_REASON_STATE_FILE)
+        try:
+            os.remove(CLEAN_SHUTDOWN_MARKER)
+        except FileNotFoundError:
+            pass
+
+        msg = (f"Boot reason: {reason} (rsts={state['rsts']}, clean shutdown marker "
+               f"{'matched' if clean else 'absent' if not marker else 'stale'}"
+               f"{', first run: not counted' if first_run else ''})")
+        if reason in ('power_loss', 'watchdog'):
+            logging.warning(msg)
+        else:
+            logging.info(msg)
+    except Exception as e:                      # never block startup
+        logging.error(f"Boot reason not recorded: {e}")
+    return state
+
+def wait_for_device_access(path, timeout_s, poll_s=1.0):
+    """Wait until path is readable and writable; returns True if it is."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if os.access(path, os.R_OK | os.W_OK):
+            return True
+        if not os.path.exists(path) or time.monotonic() >= deadline:
+            return False
+        time.sleep(poll_s)
+
 # ============================================================================
 # CACHED BME280 CALIBRATION (#6)
 # ============================================================================
@@ -446,21 +684,69 @@ alert_manager = AlertManager(
 
 alert_manager.load()
 
+
+def sync_alert_flags():
+    """
+    Rebuild the in-memory "alert sent" flags from the persisted alert state.
+
+    The flags reset to False on every restart while AlertManager restores
+    'active' from disk; without this, an alert that was active at shutdown
+    could never be cleared (the clear paths are gated on the flags).
+    """
+    global leak_alert_sent, low_flow_alert_sent
+    leak_alert_sent = alert_manager.is_active('leak_detected')
+    low_flow_alert_sent = alert_manager.is_active('low_flow')
+
 # ============================================================================
 # SIGHUP HANDLER
 # ============================================================================
 
+_reload_requested = False
+
+
 def _sighup_handler(signum, frame):
+    # Only set a flag. Reloading here would take the config lock, and the main
+    # thread this handler interrupts may already hold it (a deadlock that would
+    # freeze pump control). The main loop calls apply_pending_reload().
+    global _reload_requested
+    _reload_requested = True
+
+
+def apply_pending_reload():
+    """Reload config.json if a SIGHUP asked for it. Returns True if it reloaded."""
+    global _reload_requested
+    if not _reload_requested:
+        return False
+    _reload_requested = False
     logging.warning("SIGHUP received: reloading config")
-    if reload_config():
-        _load_thresholds()
-        alert_manager._cooldown_minutes = get_config('alerts.email_cooldown_minutes', 60)
-        alert_manager._reminder_hours   = get_config('alerts.email_reminder_hours',   12)
-        logging.warning("Config reloaded and thresholds updated")
-    else:
+    if not reload_config():
         logging.error("Config reload failed")
+        return False
+    _load_thresholds()
+    alert_manager._cooldown_minutes = get_config('alerts.email_cooldown_minutes', 60)
+    alert_manager._reminder_hours   = get_config('alerts.email_reminder_hours',   12)
+    logging.warning(
+        f"Config reloaded and thresholds updated "
+        f"(maintenance flags on: {', '.join(_maintenance_flags()) or 'none'})")
+    return True
 
 signal.signal(signal.SIGHUP, _sighup_handler)
+
+
+def _sigterm_handler(signum, frame):
+    # systemd stop: unwind through main()'s finally, which saves the pump and
+    # alert state and releases the GPIO lines (pumps go to their fail-safe state).
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, _sigterm_handler)
+
+
+def _maintenance_flags():
+    """Names of the maintenance flags that are currently on."""
+    flags = (('EMAILS', DISABLE_EMAILS), ('PUMP TESTING', DISABLE_PUMP_TESTING),
+             ('FLOW ALERTS', DISABLE_FLOW_ALERTS), ('AERATOR', DISABLE_AERATOR),
+             ('FAN', DISABLE_FAN))
+    return [name for name, on in flags if on]
 
 # ============================================================================
 # EMAIL HELPER
@@ -531,27 +817,39 @@ def setup_gpio():
             GPIO.remove_event_detect(pin)
         except Exception:
             pass
-    GPIO.add_event_detect(FLOW_SENSOR_INLET_GPIO,  GPIO.FALLING, callback=countPulse_inlet)
-    GPIO.add_event_detect(FLOW_SENSOR_OUTLET_GPIO, GPIO.FALLING, callback=countPulse_outlet)
+    GPIO.add_event_detect(FLOW_SENSOR_INLET_GPIO,  GPIO.BOTH, callback=countPulse_inlet)
+    GPIO.add_event_detect(FLOW_SENSOR_OUTLET_GPIO, GPIO.BOTH, callback=countPulse_outlet)
 
 # ============================================================================
 # FLOW SENSOR INTERRUPTS (thread-safe via lock - #1)
 # ============================================================================
 
 def countPulse_inlet(channel):
-    """Interrupt handler for inlet flow sensor"""
-    global count_inlet
-    with _flow_lock:
-        if flow_measurement_active:
-            count_inlet += 1
+    """Interrupt handler for inlet flow sensor — counts only pulses with LOW width >= PULSE_MIN_WIDTH_S"""
+    global count_inlet, _inlet_falling_time
+    if GPIO.input(channel) == GPIO.LOW:
+        _inlet_falling_time = _now()
+    else:
+        t = _now()
+        if _inlet_falling_time > 0 and (t - _inlet_falling_time) >= PULSE_MIN_WIDTH_S:
+            with _flow_lock:
+                if flow_measurement_active:
+                    count_inlet += 1
+        _inlet_falling_time = 0.0
 
 
 def countPulse_outlet(channel):
-    """Interrupt handler for outlet flow sensor"""
-    global count_outlet
-    with _flow_lock:
-        if flow_measurement_active:
-            count_outlet += 1
+    """Interrupt handler for outlet flow sensor — counts only pulses with LOW width >= PULSE_MIN_WIDTH_S"""
+    global count_outlet, _outlet_falling_time
+    if GPIO.input(channel) == GPIO.LOW:
+        _outlet_falling_time = _now()
+    else:
+        t = _now()
+        if _outlet_falling_time > 0 and (t - _outlet_falling_time) >= PULSE_MIN_WIDTH_S:
+            with _flow_lock:
+                if flow_measurement_active:
+                    count_outlet += 1
+        _outlet_falling_time = 0.0
 
 
 # ============================================================================
@@ -565,22 +863,33 @@ def start_flow_measurement():
         count_inlet = 0
         count_outlet = 0
         flow_measurement_active = True
-    flow_measurement_start_time = time.time()
+        flow_measurement_start_time = _now()
+
+
+def stop_flow_measurement():
+    """Stop counting and return (inlet_pulses, outlet_pulses, elapsed_seconds).
+
+    elapsed_seconds is the measured length of the window. The main loop does
+    not wake exactly on time, so dividing by the nominal duration over-reads.
+    """
+    global flow_measurement_active
+    with _flow_lock:
+        flow_measurement_active = False
+        start = flow_measurement_start_time
+        elapsed = _now() - start if start is not None else 0.0
+        return count_inlet, count_outlet, elapsed
 
 
 def check_flow_measurement():
-    """Check if flow measurement period is complete"""
-    global flow_measurement_active
-
+    """If the measurement period is complete, stop counting and return the
+    measured window length in seconds; otherwise return None."""
     if not flow_measurement_active:
-        return False
+        return None
 
-    if time.time() - flow_measurement_start_time >= FLOW_MEASUREMENT_DURATION:
-        with _flow_lock:
-            flow_measurement_active = False
-        return True
+    if _now() - flow_measurement_start_time >= FLOW_MEASUREMENT_DURATION:
+        return stop_flow_measurement()[2]
 
-    return False
+    return None
 
 
 # ============================================================================
@@ -594,8 +903,6 @@ _TREND_1H_READINGS   = 360  # 360 readings × 10s = 3600s = 1-hour average
 # Deque automatically drops oldest when full
 _flow_trend_history = deque(maxlen=_TREND_HISTORY_SIZE)   # 24h of inlet flow readings
 _flow_trend_1h = deque(maxlen=_TREND_1H_READINGS)         # 1h of inlet flow readings
-
-FLOW_TREND_DROP_PCT = get_config('waterflow.flow.trend_drop_pct', 0.20)
 
 
 def update_flow_trend(flow_inlet_lpm):
@@ -643,11 +950,12 @@ def validate_flow_reading(flow_inlet, flow_outlet):
     # Spike detection — skip when smoothed is 0 (startup) or too small to be a reliable baseline.
     # If smoothed drops near zero (e.g. after aerator suppression or a restart), all real readings
     # would be rejected as spikes, permanently locking out updates. Only apply when baseline is
-    # large enough that a valid reading at MIN_FLOW_THRESHOLD wouldn't be falsely flagged.
+    # at MIN_FLOW_THRESHOLD — if smoothed is below that, the pump isn't confirmed running yet and
+    # spike-checking would reject real flow readings coming in after a restart or line clean.
     # Also skip while backup_pump_active: the backup pump may have significantly different flow
     # characteristics than the main pump, so the main pump's smoothed baseline is not a valid
     # reference and would cause genuine backup pump readings to be rejected as spikes.
-    spike_min_baseline = MIN_FLOW_THRESHOLD / MAX_SPIKE_MULTIPLIER
+    spike_min_baseline = MIN_FLOW_THRESHOLD
     if not backup_pump_active:
         if smoothed_flow_inlet > spike_min_baseline and flow_inlet > smoothed_flow_inlet * MAX_SPIKE_MULTIPLIER:
             issues.append(f"Inlet flow spike: {flow_inlet:.3f} vs smoothed {smoothed_flow_inlet:.3f} L/min")
@@ -665,15 +973,18 @@ _daily_volume_date   = datetime.now().date()
 _volume_lock         = threading.Lock()
 
 
-def accumulate_flow_volume(flow_inlet_lpm):
+def accumulate_flow_volume(flow_inlet_lpm, duration_s=None):
     """
     Add the volume for one measurement period to the daily total.
-    flow_inlet_lpm (L/min) × FLOW_MEASUREMENT_DURATION (s) / 60 = liters
+    flow_inlet_lpm (L/min) x duration_s (s) / 60 = liters; duration_s defaults
+    to the nominal FLOW_MEASUREMENT_DURATION.
     Resets at midnight automatically.
     """
     global _daily_volume_liters, _daily_volume_date
     today = datetime.now().date()
-    liters_this_period = flow_inlet_lpm * FLOW_MEASUREMENT_DURATION / 60.0
+    if duration_s is None:
+        duration_s = FLOW_MEASUREMENT_DURATION
+    liters_this_period = flow_inlet_lpm * duration_s / 60.0
     with _volume_lock:
         if today != _daily_volume_date:
             _daily_volume_liters = 0.0
@@ -698,7 +1009,7 @@ def update_daily_summary(temps, conditions, flow_inlet, flow_outlet):
     """Update DailySummary with current readings."""
     daily_summary.update('flow_inlet_lpm', flow_inlet)
     daily_summary.update('flow_outlet_lpm', flow_outlet)
-    daily_summary.update('daily_volume_l', get_daily_volume())
+    daily_summary.update_total('daily_volume_l', get_daily_volume())   # resets at midnight
 
     for sensor_name, temp_c in temps.items():
         if sensor_name in ('water', 'reservoir', 'nft_drain', 'nft drain', 'outdoor', 'enclosure'):
@@ -730,7 +1041,7 @@ def check_daily_summary():
         f"Date: {datetime.now().strftime('%Y-%m-%d')}\n"
         f"Generated: {datetime.now().strftime('%H:%M:%S')}\n\n"
         f"Water Flow:\n"
-        f"  Daily volume:     {_fmt(daily_summary.get_sum('daily_volume_l'), '.2f')} L\n"
+        f"  Volume pumped:    {_fmt(daily_summary.get_total('daily_volume_l'), '.1f')} L since the last summary\n"
         f"  Flow avg (inlet): {_fmt(daily_summary.get_avg('flow_inlet_lpm'), '.3f')} L/min\n"
         f"  Flow min (inlet): {_fmt(daily_summary.get_min('flow_inlet_lpm'), '.3f')} L/min\n\n"
         f"Temperatures (C):\n"
@@ -766,13 +1077,37 @@ def check_daily_summary():
 # MONITOR FLOW
 # ============================================================================
 
-def monitor_flow():
-    """Process completed flow measurement and check for issues"""
+def _flow_is_low():
+    """True when both flow sensors read below MIN_FLOW_THRESHOLD.
+
+    When only the feed (inlet) sensor reads low the water is still reaching
+    the drain, so this is a sensor stall, not low flow: log it (throttled)
+    and keep the pumps as they are.
+    """
+    if smoothed_flow_inlet >= MIN_FLOW_THRESHOLD:
+        return False
+    if smoothed_flow_outlet >= MIN_FLOW_THRESHOLD:
+        _log_throttled(
+            'feed_sensor_disagrees',
+            f"Feed sensor reads {smoothed_flow_inlet:.3f} L/min but the drain sensor shows "
+            f"{smoothed_flow_outlet:.3f} L/min - treating as a feed sensor stall, not low flow",
+            interval=600)
+        return False
+    return True
+
+
+def monitor_flow(elapsed_s=None):
+    """Process a completed flow measurement and check for issues.
+
+    elapsed_s is the measured length of the window (from check_flow_measurement);
+    without it the nominal FLOW_MEASUREMENT_DURATION is assumed.
+    """
     global smoothed_flow_inlet, smoothed_flow_outlet
     global flow_history_inlet, flow_history_outlet
     global low_flow_start_time, flow_imbalance_start_time
     global low_flow_alert_sent, leak_alert_sent
     global recovery_attempted, backup_pump_active
+    global pump_at_max_duty_start_time
     global consecutive_failures
 
     try:
@@ -782,13 +1117,13 @@ def monitor_flow():
             snapshot_outlet = count_outlet
 
         # Calculate flow rates (L/min)
-        duration = FLOW_MEASUREMENT_DURATION
-        flow_inlet  = snapshot_inlet  / (FLOW_CALIBRATION_FACTOR * duration)
-        flow_outlet = snapshot_outlet / (FLOW_CALIBRATION_FACTOR * duration)
+        duration = elapsed_s if elapsed_s and elapsed_s > 0 else FLOW_MEASUREMENT_DURATION
+        flow_inlet  = snapshot_inlet  / (FLOW_CALIBRATION_FACTOR_INLET * duration)
+        flow_outlet = snapshot_outlet / (FLOW_CALIBRATION_FACTOR_OUTLET * duration)
 
         # Suppress flow readings while aerator is on or during settling period after it turns off.
         # The aerator causes air bubbles/turbulence that produce false high readings on both sensors.
-        time_since_toggle = time.time() - last_aeration_toggle
+        time_since_toggle = _now() - last_aeration_toggle
         if aeration_state or (not aeration_state and time_since_toggle < AERATOR_FLOW_SUPPRESS):
             if aeration_state:
                 logging.debug("[FLOW] Skipping reading — aerator is ON")
@@ -799,6 +1134,17 @@ def monitor_flow():
                 )
             return  # Don't update baseline or trigger alerts during aerator disturbance
 
+        # Planned low-SOC OFF window (or just restarted from one): no flow is expected,
+        # so don't feed zeros into the baseline or start the low-flow/failover timer.
+        # A pump that fails to restart is caught normally once the grace period ends.
+        restart_grace = MAIN_PUMP_LOW_SOC_CFG['cycling']['restart_grace_seconds']
+        if main_pump_planned_off or (
+                main_pump_planned_restart is not None
+                and _now() - main_pump_planned_restart < restart_grace):
+            low_flow_start_time = None
+            logging.debug("[FLOW] Skipping reading — planned main pump OFF window / restart grace")
+            return
+
         # Validate flow readings before using them
         is_valid, validation_issues = validate_flow_reading(flow_inlet, flow_outlet)
         if not is_valid:
@@ -807,7 +1153,7 @@ def monitor_flow():
             return  # Skip accumulation, smoothing, and alert checks for this cycle
 
         # Accumulate daily volume (#15)
-        accumulate_flow_volume(flow_inlet)
+        accumulate_flow_volume(flow_inlet, duration)
 
         # Update flow trend history (#12)
         update_flow_trend(flow_inlet)
@@ -829,8 +1175,10 @@ def monitor_flow():
         smoothed_flow_outlet = sum(f * w for f, w in zip(flow_history_outlet, weights)) / sum(weights)
 
         # Closed-loop duty cycle control targeting MAIN_PUMP_TARGET_FLOW L/min
+        # (suspended while a low-SOC pump mode owns the duty cycle)
         if (MAIN_PUMP_PWM_ENABLED and MAIN_PUMP_TARGET_FLOW > 0
-                and not backup_pump_active and main_pump_duty_cycle > 0):
+                and not backup_pump_active and main_pump_duty_cycle > 0
+                and pump_low_soc.mode == load_shedding.PUMP_NORMAL):
             error = MAIN_PUMP_TARGET_FLOW - smoothed_flow_inlet
             if abs(error) > MAIN_PUMP_FLOW_DEADBAND:
                 step = max(-MAIN_PUMP_FLOW_MAX_STEP,
@@ -844,6 +1192,37 @@ def monitor_flow():
                         f"duty {main_pump_duty_cycle:.1f}% -> {new_duty:.1f}%"
                     )
                     set_main_pump_speed(new_duty)
+
+        # Track when pump is maxed out but still below target (capacity exhausted)
+        if (MAIN_PUMP_PWM_ENABLED and MAIN_PUMP_TARGET_FLOW > 0
+                and not backup_pump_active and main_pump_duty_cycle > 0
+                and pump_low_soc.mode == load_shedding.PUMP_NORMAL):
+            at_max = (main_pump_duty_cycle >= 99.5
+                      and smoothed_flow_inlet < MAIN_PUMP_TARGET_FLOW - MAIN_PUMP_FLOW_DEADBAND)
+            if at_max:
+                if pump_at_max_duty_start_time is None:
+                    pump_at_max_duty_start_time = _now()
+                elif _now() - pump_at_max_duty_start_time > 300:
+                    alert_type = 'pump_capacity_exhausted'
+                    should_send, reason = alert_manager.should_send(alert_type)
+                    if should_send:
+                        send_email_alert(
+                            "Warning: Pump at Maximum Capacity — Flow Below Target",
+                            f"The pump duty cycle has been at 100% for over 5 minutes but flow "
+                            f"is still below the target.\n\n"
+                            f"Target flow:   {MAIN_PUMP_TARGET_FLOW:.1f} L/min\n"
+                            f"Current flow:  {smoothed_flow_inlet:.3f} L/min\n"
+                            f"Duty cycle:    {main_pump_duty_cycle:.1f}%\n\n"
+                            f"The pump is running at maximum speed but cannot reach the target. "
+                            f"This may indicate a developing blockage, pump wear, or a target "
+                            f"that exceeds the pump's current capacity.\n\n"
+                            f"Alert reason: {reason}\n"
+                            f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+                        )
+                        alert_manager.mark_sent(alert_type)
+            else:
+                pump_at_max_duty_start_time = None
+                alert_manager.clear('pump_capacity_exhausted')
 
         # Skip flow alert logic if disabled
         if DISABLE_FLOW_ALERTS:
@@ -884,11 +1263,16 @@ def monitor_flow():
             if avg_24h is not None and avg_1h is not None and avg_1h >= avg_24h * 0.90:
                 alert_manager.clear('flow_degradation_trend')
 
-        # Check for low flow
-        if smoothed_flow_inlet < MIN_FLOW_THRESHOLD:
+        # Check for low flow. Both sensors must agree: the feed sensor can stall
+        # for several minutes after a pump change while water keeps flowing,
+        # and a false recovery cycles and fails over pumps for nothing. If the
+        # pumps really stop, the drain sensor follows within a minute or two
+        # as the channels empty. A dead drain sensor (reading 0) leaves the
+        # feed sensor in charge, as before.
+        if _flow_is_low():
             if low_flow_start_time is None:
-                low_flow_start_time = time.time()
-            elif time.time() - low_flow_start_time > FLOW_WARNING_DELAY:
+                low_flow_start_time = _now()
+            elif _now() - low_flow_start_time > FLOW_WARNING_DELAY:
                 if not recovery_attempted:
                     attempt_pump_recovery()
                 elif not low_flow_alert_sent:
@@ -912,7 +1296,7 @@ def monitor_flow():
                         alert_manager.mark_sent(alert_type)
                         low_flow_alert_sent = True
         else:
-            if low_flow_start_time is not None:
+            if low_flow_start_time is not None or low_flow_alert_sent:
                 if backup_pump_active:
                     logging.warning(
                         f"Flow restored on backup pump ({smoothed_flow_inlet:.3f} L/min) "
@@ -970,8 +1354,8 @@ def monitor_flow():
 
         if imbalance_triggered:
             if flow_imbalance_start_time is None:
-                flow_imbalance_start_time = time.time()
-            elif (time.time() - flow_imbalance_start_time > FLOW_IMBALANCE_DURATION
+                flow_imbalance_start_time = _now()
+            elif (_now() - flow_imbalance_start_time > FLOW_IMBALANCE_DURATION
                     and not leak_alert_sent):
                 alert_type = 'leak_detected'
                 should_send, reason = alert_manager.should_send(alert_type)
@@ -989,7 +1373,7 @@ def monitor_flow():
                     alert_manager.mark_sent(alert_type)
                     leak_alert_sent = True
         else:
-            if flow_imbalance_start_time is not None:
+            if flow_imbalance_start_time is not None or leak_alert_sent:
                 if leak_alert_sent and alert_manager.clear('leak_detected'):
                     send_email_alert(
                         "Flow Balance Restored",
@@ -1102,9 +1486,11 @@ def read_all_temperatures():
                     elif logical_name == 'enclosure':
                         sensors_available['enclosure_temp'] = True
     else:
-        logging.warning(
+        _log_throttled(
+            'sensor_map',
             "DS18B20_SENSOR_MAP not configured — skipping unmapped sensors. "
-            "Configure sensor_map in config.json to assign sensor roles."
+            "Configure sensor_map in config.json to assign sensor roles.",
+            interval=3600,
         )
 
     if 'water' not in temps and 'reservoir' not in temps:
@@ -1113,6 +1499,23 @@ def read_all_temperatures():
         sensors_available['enclosure_temp'] = False
 
     return temps
+
+_temps_cache = {}
+_temps_cache_time = None
+
+
+def get_temperatures(max_age=0):
+    """Temperatures no older than max_age seconds (0 = read the sensors now).
+
+    Reading the DS18B20s takes about a second each, so the 1 s main loop must
+    not read them on every pass.
+    """
+    global _temps_cache, _temps_cache_time
+    if _temps_cache_time is None or _now() - _temps_cache_time >= max_age:
+        _temps_cache = read_all_temperatures()
+        _temps_cache_time = _now()
+    return _temps_cache
+
 
 # ============================================================================
 # BME280 ENVIRONMENTAL SENSOR (with cached calibration - #6)
@@ -1215,12 +1618,34 @@ def _alert_battery_data_unavailable(reason):
         )
         alert_manager.mark_sent(alert_type)
     else:
-        logging.warning(f"Battery data unavailable: {reason}")
+        _log_throttled('battery_data', f"Battery data unavailable: {reason}")
+
+
+_battery_file_mtime = None   # mtime last seen on BATTERY_DATA_FILE
+_battery_file_seen = None    # _now() at which that version was written (estimated)
+
+
+def _battery_file_age():
+    """Seconds since BATTERY_DATA_FILE was last rewritten, on the monotonic clock.
+
+    Comparing the mtime with time.time() reports a fresh file as stale when the
+    wall clock steps (NTP sync after boot). The wall clock is used only the first
+    time the file is seen; after that a changed mtime means "just rewritten".
+    """
+    global _battery_file_mtime, _battery_file_seen
+    mtime = os.path.getmtime(BATTERY_DATA_FILE)
+    now = _now()
+    if _battery_file_mtime is None or mtime < _battery_file_mtime:
+        _battery_file_seen = now - max(0.0, time.time() - mtime)
+    elif mtime > _battery_file_mtime:
+        _battery_file_seen = now
+    _battery_file_mtime = mtime
+    return now - _battery_file_seen
 
 
 def read_battery_soc():
     """Read battery SOC and controller temperature from Renogy data file and check monitor health"""
-    global battery_soc, renogy_monitor_healthy, renogy_controller_temp_c
+    global battery_soc, renogy_monitor_healthy, renogy_controller_temp_c, battery_soc_confidence
 
     try:
         uptime = _system_uptime_seconds()
@@ -1232,9 +1657,8 @@ def read_battery_soc():
             _alert_battery_data_unavailable("battery data file not found (is renogy.py running?)")
             return None
 
-        file_age = time.time() - os.path.getmtime(BATTERY_DATA_FILE)
+        file_age = _battery_file_age()
         if file_age > BATTERY_DATA_TIMEOUT:
-            logging.warning(f"Battery data file is stale ({file_age:.0f}s old)")
             _alert_battery_data_unavailable(f"battery data file is stale ({file_age:.0f}s old)")
             return None
 
@@ -1261,6 +1685,14 @@ def read_battery_soc():
                         except ValueError:
                             continue
 
+                if line.strip().startswith('battery_soc_confidence{'):
+                    parts = line.strip().split()
+                    if len(parts) >= 2:
+                        try:
+                            battery_soc_confidence = float(parts[-1])
+                        except ValueError:
+                            pass
+
                 if line.strip().startswith('controller_temperature{'):
                     parts = line.strip().split()
                     if len(parts) >= 2:
@@ -1270,7 +1702,8 @@ def read_battery_soc():
                             pass
 
         if renogy_healthy_found and not renogy_monitor_healthy:
-            logging.warning("Renogy monitor reports unhealthy status - battery data may be unreliable")
+            _log_throttled('renogy_unhealthy',
+                           "Renogy monitor reports unhealthy status - battery data may be unreliable")
 
         if soc_found:
             alert_manager.clear('battery_data_unavailable')
@@ -1287,19 +1720,20 @@ def read_battery_soc():
 
 def get_aeration_by_temperature_c(water_temp_c):
     """Get aeration on/off timing (seconds) based on water temperature (degrees C)."""
-    if water_temp_c > WATER_TEMP_HOT_C:
-        return AERATION_TIER_HOT_ON, AERATION_TIER_HOT_OFF
-    elif water_temp_c > WATER_TEMP_WARM_C:
-        return AERATION_TIER_WARM_ON, AERATION_TIER_WARM_OFF
-    elif water_temp_c > WATER_TEMP_MODERATE_C:
-        return AERATION_TIER_MODERATE_ON, AERATION_TIER_MODERATE_OFF
-    else:
-        return AERATION_TIER_COOL_ON, AERATION_TIER_COOL_OFF
+    tier = load_shedding.temperature_tier(
+        water_temp_c, WATER_TEMP_HOT_C, WATER_TEMP_WARM_C, WATER_TEMP_MODERATE_C)
+    return {
+        'hot':      (AERATION_TIER_HOT_ON, AERATION_TIER_HOT_OFF),
+        'warm':     (AERATION_TIER_WARM_ON, AERATION_TIER_WARM_OFF),
+        'moderate': (AERATION_TIER_MODERATE_ON, AERATION_TIER_MODERATE_OFF),
+        'cool':     (AERATION_TIER_COOL_ON, AERATION_TIER_COOL_OFF),
+    }[tier]
 
 
 def control_aeration():
     """Control aeration pump with battery-based load shedding"""
     global aeration_state, last_aeration_toggle, aeration_mode, _aeration_soc_tier
+    global load_shed_tier, aeration_temp_tier, last_water_temp_c
 
     if DISABLE_AERATOR:
         set_aeration(False)
@@ -1310,40 +1744,47 @@ def control_aeration():
         return
 
     soc = read_battery_soc()
-    temps = read_all_temperatures()
+    # The environment pass refreshes the cache every ENV_INTERVAL; this only
+    # reads the sensors itself if that pass has stopped running.
+    temps = get_temperatures(max_age=2 * ENV_INTERVAL)
 
-    if soc is not None and soc < BATTERY_THRESHOLD_DISABLE:
-        mode = "disabled"
-        on_duration = 0
-        off_duration = 9999999
-        new_tier = "disabled"
-    elif soc is not None and soc < BATTERY_THRESHOLD_REDUCE:
-        mode = "reduced"
-        on_duration = AERATION_ON_DURATION_REDUCED
-        off_duration = AERATION_OFF_DURATION_REDUCED
-        new_tier = "reduced"
-    else:
-        mode = "normal"
-        on_duration = AERATION_ON_DURATION
-        off_duration = AERATION_OFF_DURATION
-        new_tier = "normal"
+    # The SOC tier caps the temperature schedule; it never lengthens on-time.
+    prev_tier = None if _aeration_soc_tier is None else load_shed_tier
+    load_shed_tier = load_shedding.soc_tier(
+        soc, prev_tier, BATTERY_THRESHOLD_DISABLE, BATTERY_THRESHOLD_REDUCE,
+        BATTERY_TIER_HYSTERESIS)
+    new_tier = load_shedding.TIER_NAMES[load_shed_tier]
+
+    water_key = 'water' if 'water' in temps else 'reservoir' if 'reservoir' in temps else None
+    temp_schedule = None
+    last_water_temp_c = None
+    aeration_temp_tier = None
+    if sensors_available['water_temp'] and water_key:
+        temp_schedule = get_aeration_by_temperature_c(temps[water_key])
+        last_water_temp_c = temps[water_key]
+        aeration_temp_tier = load_shedding.temperature_tier(
+            temps[water_key], WATER_TEMP_HOT_C, WATER_TEMP_WARM_C, WATER_TEMP_MODERATE_C)
+
+    on_duration, off_duration = load_shedding.aeration_schedule(
+        load_shed_tier,
+        (AERATION_ON_DURATION, AERATION_OFF_DURATION),
+        (AERATION_ON_DURATION_REDUCED, AERATION_OFF_DURATION_REDUCED),
+        temp_schedule,
+    )
+    mode = new_tier
 
     # Reset the aeration timer when SOC tier changes so the new schedule starts
     # cleanly rather than inheriting a mid-cycle offset from the old schedule.
     if new_tier != _aeration_soc_tier:
         if _aeration_soc_tier is not None:
             logging.warning(
-                f"Aeration SOC tier changed: {_aeration_soc_tier} → {new_tier} "
-                f"(SOC={soc}%) — resetting aeration timer"
+                f"Load shedding tier changed: {_aeration_soc_tier} → {new_tier} "
+                f"(SOC={soc}%, aerator "
+                f"{f'on {on_duration}s / off {off_duration}s' if on_duration else 'off'}) "
+                f"— resetting aeration timer"
             )
         _aeration_soc_tier = new_tier
-        last_aeration_toggle = time.time()
-
-    # Temperature-based adjustment (all thresholds in C now - #13)
-    water_key = 'water' if 'water' in temps else 'reservoir' if 'reservoir' in temps else None
-    if sensors_available['water_temp'] and water_key:
-        on_duration, off_duration = get_aeration_by_temperature_c(temps[water_key])
-        mode = f"{mode}-{temps[water_key]:.1f}C"
+        last_aeration_toggle = _now()
 
     # Alert if load shedding active
     if mode.startswith("disabled"):
@@ -1360,13 +1801,9 @@ def control_aeration():
             alert_manager.mark_sent(alert_type)
     else:
         alert_manager.clear('aeration_disabled')
-        if mode.startswith("reduced"):
-            logging.warning(
-                f"Aeration load shedding active: reduced schedule "
-                f"(SOC={soc}%, mode={mode})"
-            )
+        # Tier changes are logged once above; nothing to log on every 1 s loop.
 
-    current_time = time.time()
+    current_time = _now()
     time_in_state = current_time - last_aeration_toggle
 
     if aeration_state:
@@ -1375,13 +1812,64 @@ def control_aeration():
             aeration_state = False
             last_aeration_toggle = current_time
     else:
-        if time_in_state >= off_duration:
-            if on_duration > 0:
-                set_aeration(True)
-                aeration_state = True
-                last_aeration_toggle = current_time
+        if on_duration > 0 and time_in_state >= off_duration:
+            set_aeration(True)
+            aeration_state = True
+            last_aeration_toggle = current_time
 
     aeration_mode = mode
+
+# ============================================================================
+# MAIN PUMP LOW-SOC CONTROL (disabled unless enabled in config)
+# ============================================================================
+
+def control_main_pump_low_soc():
+    """Apply the low-SOC main pump plan: reduced PWM duty and/or bounded OFF windows.
+
+    Never touches the pumps while the backup pump is active (failover owns them).
+    """
+    global main_pump_planned_off, main_pump_planned_restart
+
+    cfg = MAIN_PUMP_LOW_SOC_CFG
+    if (not cfg['reduced_speed']['enabled'] and not cfg['cycling']['enabled']
+            and pump_low_soc.mode == load_shedding.PUMP_NORMAL and not main_pump_planned_off):
+        return   # both tiers disabled (default): nothing to do
+
+    prev_mode = pump_low_soc.mode
+    flow_alert = any(alert_manager.is_active(a) for a in _FLOW_ALERT_TYPES)
+    mode, run, duty = pump_low_soc.update(
+        _now(), MAIN_PUMP_LOW_SOC_CFG, read_battery_soc(), battery_soc_confidence,
+        water_temp_c=last_water_temp_c, flow_alert_active=flow_alert,
+        backup_active=backup_pump_active,
+    )
+    if backup_pump_active:
+        main_pump_planned_off = False
+        return
+
+    if mode != prev_mode:
+        logging.warning(
+            f"Main pump low-SOC mode: {load_shedding.PUMP_MODE_NAMES[prev_mode]} → "
+            f"{load_shedding.PUMP_MODE_NAMES[mode]} ({pump_low_soc.reason})"
+        )
+
+    if not run:
+        if not main_pump_planned_off:
+            logging.warning(f"Main pump planned OFF window started ({pump_low_soc.reason})")
+            set_main_pump(False)
+            main_pump_planned_off = True
+        return
+
+    if main_pump_planned_off:
+        logging.warning("Main pump planned OFF window ended — restarting main pump")
+        set_main_pump(True, duty_cycle=duty)
+        main_pump_planned_off = False
+        main_pump_planned_restart = _now()
+    elif mode != prev_mode and main_pump_duty_cycle > 0:
+        set_main_pump(True, duty_cycle=duty)
+    elif (duty is not None and MAIN_PUMP_PWM_ENABLED and main_pump_duty_cycle > 0
+            and abs(main_pump_duty_cycle - max(float(MAIN_PUMP_MIN_DUTY), duty)) > 0.5):
+        # Something else (e.g. a successful recovery) restored the default duty
+        set_main_pump(True, duty_cycle=duty)
 
 # ============================================================================
 # FAN CONTROL
@@ -1418,12 +1906,14 @@ def control_ventilation_fan(conditions, temps):
         # Fallback: use Renogy controller temperature if configured and available.
         # The MPPT chip runs 5–15°C above enclosure ambient under load, so this
         # causes the fan to run more conservatively (earlier ON) — the safe direction.
-        if (get_config('waterflow.fan.use_renogy_temp_as_enclosure_fallback', False)
+        if (get_config('waterflow.fan.use_renogy_temp_as_enclosure_fallback', True)
                 and renogy_controller_temp_c is not None):
             enclosure_temp_c = renogy_controller_temp_c
-            logging.warning(
+            _log_throttled(
+                'fan_fallback',
                 f"BME280 and enclosure DS18B20 unavailable — using Renogy controller "
-                f"temperature ({renogy_controller_temp_c:.1f}°C) as enclosure proxy"
+                f"temperature ({renogy_controller_temp_c:.1f}°C) as enclosure proxy",
+                interval=3600,
             )
         else:
             if fan_running:
@@ -1431,7 +1921,7 @@ def control_ventilation_fan(conditions, temps):
                 fan_running = False
             return
 
-    if time.time() - fan_last_toggle < FAN_MIN_TOGGLE_INTERVAL:
+    if _now() - fan_last_toggle < FAN_MIN_TOGGLE_INTERVAL:
         return
 
     # Battery SOC load shedding: at critically low SOC only run fan if above
@@ -1483,7 +1973,7 @@ def control_ventilation_fan(conditions, temps):
     if should_run != fan_running:
         set_fan(should_run)
         fan_running = should_run
-        fan_last_toggle = time.time()
+        fan_last_toggle = _now()
 
 # ============================================================================
 # TEMPERATURE MONITORING (NFT System)
@@ -1648,117 +2138,180 @@ def check_humidity_alerts(conditions):
 # PUMP TESTING
 # ============================================================================
 
-def should_run_pump_test():
-    """Check if backup pump test is due"""
-    global last_pump_test
+_PUMP_TEST_QUIET_REASONS = ('test not due', 'retest not due yet',
+                            'main pump recheck not due', 'outside test window')
 
+
+def next_pump_test_action():
+    """Which pump test should run now: one of pump_test.ACTION_* or None.
+
+    pump_test.decide() holds the schedule and the preconditions; this hands it
+    the controller's current view of the system.
+    """
     if DISABLE_PUMP_TESTING:
-        return False
+        return None
 
-    if last_pump_test == 0:
-        return False
+    main_flow_ok = (smoothed_flow_inlet >= MIN_FLOW_THRESHOLD
+                    and low_flow_start_time is None
+                    and not main_pump_planned_off)
+    flow_alert = any(alert_manager.is_active(a) for a in _FLOW_ALERT_TYPES)
+    action, reason = pump_test.decide(
+        time.time(), pump_state, PUMP_TEST_CFG,
+        uptime_s=_system_uptime_seconds(),
+        backup_active=backup_pump_active,
+        main_flow_ok=main_flow_ok,
+        flow_alert_active=flow_alert,
+        soc=read_battery_soc(),
+        soc_confidence=battery_soc_confidence,
+    )
+    if action is None and reason not in _PUMP_TEST_QUIET_REASONS and not reason.startswith('uptime'):
+        # Due, but a precondition is holding it back: say why, at most hourly
+        _log_throttled('pump_test_wait', f"Pump test is due but waiting: {reason}", interval=3600)
+    return action
 
-    # Skip pump test if battery SOC is too low (#14)
-    soc = read_battery_soc()
-    if soc is not None and soc < BATTERY_SKIP_PUMP_TEST_BELOW:
-        logging.warning(
-            f"Skipping pump test: battery SOC {soc:.1f}% < "
-            f"{BATTERY_SKIP_PUMP_TEST_BELOW}% (threshold)"
-        )
-        return False
 
-    return time.time() - last_pump_test > PUMP_TEST_INTERVAL
+def _pump_test_window_text():
+    start, end = PUMP_TEST_CFG['test_window_hours']
+    return f"{start:02d}:00-{end:02d}:00"
 
 
-def test_backup_pump():
-    """
-    Test backup pump functionality, or recheck main pump if currently in failover.
-    """
-    global last_pump_test, backup_pump_active
-
-    if backup_pump_active:
-        logging.info("Pump test: in failover mode - rechecking main pump")
-
-        set_backup_pump(False)
-        time.sleep(PUMP_CYCLE_PAUSE)
-        set_main_pump(True)
-
-        time.sleep(PUMP_TEST_DURATION)
-        test_flow = smoothed_flow_inlet
-
-        if test_flow >= MIN_FLOW_THRESHOLD:
-            backup_pump_active = False
-            alert_manager.clear('backup_pump_failover')
-            alert_manager.clear('pump_recovery_failed')
-            logging.warning(
-                f"Pump test: main pump recovered ({test_flow:.3f} L/min) - "
-                f"switched back from backup"
-            )
-            send_email_alert(
-                "Main Pump Recovered - Failover Cleared",
-                f"The scheduled pump test found the main pump is working again.\n"
-                f"System has switched back to the main pump.\n\n"
-                f"Flow during test: {test_flow:.3f} L/min\n"
-                f"Threshold: {MIN_FLOW_THRESHOLD} L/min\n"
-                f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                f"No further action required. Next pump test in "
-                f"{PUMP_TEST_INTERVAL/3600:.0f} hours."
-            )
-        else:
-            set_main_pump(False)
-            time.sleep(PUMP_CYCLE_PAUSE)
-            set_backup_pump(True)
-            logging.warning(
-                f"Pump test: main pump still failing ({test_flow:.3f} L/min) - "
-                f"returned to backup"
-            )
-            send_email_alert(
-                "Main Pump Still Failing - Remaining on Backup",
-                f"The scheduled pump recheck found the main pump is still not working.\n"
-                f"System has returned to the backup pump.\n\n"
-                f"Flow during test: {test_flow:.3f} L/min\n"
-                f"Threshold: {MIN_FLOW_THRESHOLD} L/min\n"
-                f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                f"Main pump requires manual inspection.\n"
-                f"Next recheck in {PUMP_TEST_INTERVAL/3600:.0f} hours."
-            )
-
+def run_pump_test(action):
+    """Run the pump test chosen by next_pump_test_action() and save the result."""
+    if action == pump_test.ACTION_RECHECK:
+        _recheck_main_pump()
     else:
-        logging.info("Starting backup pump test")
+        _test_backup_pump(action)
+    save_state()
 
+
+def _recheck_main_pump():
+    """In failover: try the main pump again and switch back if it delivers."""
+    global backup_pump_active
+
+    logging.warning("Pump test: in failover mode - rechecking main pump")
+    recheck_hours = PUMP_TEST_CFG['failover_recheck_interval_seconds'] / 3600
+
+    set_backup_pump(False)
+    time.sleep(PUMP_CYCLE_PAUSE)
+    set_main_pump(True)
+
+    # Let the flow settle, then measure it: smoothed_flow_inlet cannot
+    # update while this function blocks the main loop.
+    time.sleep(max(0, PUMP_TEST_DURATION - (FLOW_MEASUREMENT_DURATION + 1)))
+    test_flow = _take_fresh_flow_reading()
+    now = time.time()
+    pump_state['last_recheck_ts'] = now
+
+    if test_flow >= MIN_FLOW_THRESHOLD:
+        backup_pump_active = False
+        pump_test.set_failover(pump_state, False, now)
+        alert_manager.clear('backup_pump_failover')
+        alert_manager.clear('pump_recovery_failed')
+        logging.warning(
+            f"Pump test: main pump recovered ({test_flow:.3f} L/min) - "
+            f"switched back from backup"
+        )
+        send_email_alert(
+            "Main Pump Recovered - Failover Cleared",
+            f"The scheduled recheck found the main pump is working again.\n"
+            f"System has switched back to the main pump.\n\n"
+            f"Flow during test: {test_flow:.3f} L/min\n"
+            f"Threshold: {MIN_FLOW_THRESHOLD} L/min\n"
+            f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            f"No further action required. Routine backup pump tests resume."
+        )
+    else:
         set_main_pump(False)
         time.sleep(PUMP_CYCLE_PAUSE)
         set_backup_pump(True)
-
-        time.sleep(PUMP_TEST_DURATION)
-        test_flow = smoothed_flow_inlet
-
-        set_backup_pump(False)
-        time.sleep(PUMP_CYCLE_PAUSE)
-        set_main_pump(True)
-
-        if test_flow >= MIN_FLOW_THRESHOLD:
-            result = "PASSED"
-            status = "OK"
-            if alert_manager.clear('pump_recovery_failed'):
-                logging.warning(
-                    "pump_recovery_failed cleared by routine backup pump test: "
-                    f"backup pump flow {test_flow:.3f} L/min >= {MIN_FLOW_THRESHOLD} L/min"
-                )
-        else:
-            result = "FAILED"
-            status = "FAIL"
-
+        logging.warning(
+            f"Pump test: main pump still failing ({test_flow:.3f} L/min) - "
+            f"returned to backup"
+        )
         send_email_alert(
-            f"{status} Backup Pump Test {result}",
-            f"Backup pump test completed.\n"
-            f"Result: {result}\n"
+            "Main Pump Still Failing - Remaining on Backup",
+            f"The scheduled recheck found the main pump is still not working.\n"
+            f"System has returned to the backup pump.\n\n"
             f"Flow during test: {test_flow:.3f} L/min\n"
             f"Threshold: {MIN_FLOW_THRESHOLD} L/min\n"
-            f"Next test in: {PUMP_TEST_INTERVAL/3600:.0f} hours"
+            f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            f"Main pump requires manual inspection.\n"
+            f"Next recheck in about {recheck_hours:.0f} hours ({_pump_test_window_text()})."
         )
 
-    last_pump_test = time.time()
+
+def _test_backup_pump(action):
+    """Routine test (or retest) of the backup pump: run it alone, measure, grade."""
+    retest = action == pump_test.ACTION_RETEST
+    logging.warning(f"Starting backup pump {'retest' if retest else 'test'}")
+
+    set_main_pump(False)
+    time.sleep(PUMP_CYCLE_PAUSE)
+    set_backup_pump(True)
+
+    # Let the flow settle, then measure it: smoothed_flow_inlet cannot
+    # update while this function blocks the main loop.
+    time.sleep(max(0, PUMP_TEST_DURATION - (FLOW_MEASUREMENT_DURATION + 1)))
+    test_flow = _take_fresh_flow_reading()
+
+    set_backup_pump(False)
+    time.sleep(PUMP_CYCLE_PAUSE)
+    set_main_pump(True)
+
+    baseline = pump_state.get('good_backup_flow_lpm')      # from the last PASS, before this test
+    result = pump_test.grade(test_flow, pump_state, PUMP_TEST_CFG, MIN_FLOW_THRESHOLD)
+    final = pump_test.record_test(pump_state, time.time(), action, result, test_flow, PUMP_TEST_CFG)
+    logging.warning(f"Backup pump {'retest' if retest else 'test'}: {result.upper()} "
+                    f"({test_flow:.3f} L/min, threshold {MIN_FLOW_THRESHOLD} L/min)")
+
+    interval_days = PUMP_TEST_CFG['test_interval_seconds'] / 86400
+    details = (
+        f"Flow during test: {test_flow:.3f} L/min\n"
+        f"Threshold: {MIN_FLOW_THRESHOLD} L/min\n"
+        f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    )
+    next_test = f"Next routine test in about {interval_days:.0f} days ({_pump_test_window_text()})."
+
+    if result == pump_test.RESULT_FAIL and not final:
+        retest_min = PUMP_TEST_CFG['retest_delay_seconds'] / 60
+        send_email_alert(
+            f"Backup Pump Test FAILED - Retest in {retest_min:.0f} min",
+            f"The backup pump did not deliver enough flow in its routine test.\n"
+            f"It will be tested once more in {retest_min:.0f} minutes (an air lock can clear);\n"
+            f"only a second failure is treated as final.\n\n" + details
+        )
+        return
+
+    if result == pump_test.RESULT_FAIL:
+        alert_manager.should_send('backup_pump_test_failed')      # marks the alert active
+        send_email_alert(
+            "FAIL Backup Pump Test FAILED",
+            f"The backup pump failed its test and the retest.\n"
+            f"If the main pump fails, there is no working backup.\n\n" + details +
+            f"\nInspect the backup pump, its relay and its intake.\n" + next_test
+        )
+        alert_manager.mark_sent('backup_pump_test_failed')
+        return
+
+    alert_manager.clear('backup_pump_test_failed')
+    if alert_manager.clear('pump_recovery_failed'):
+        logging.warning(
+            "pump_recovery_failed cleared by backup pump test: "
+            f"backup pump flow {test_flow:.3f} L/min >= {MIN_FLOW_THRESHOLD} L/min"
+        )
+    if result == pump_test.RESULT_WARN:
+        send_email_alert(
+            "WARN Backup Pump Test: Flow Lower Than Before",
+            f"The backup pump works, but delivers much less than at its last good test.\n\n" + details +
+            f"Last good test: {baseline:.3f} L/min "
+            f"(warning below {PUMP_TEST_CFG['backup_degraded_ratio'] * 100:.0f}% of that)\n\n"
+            f"Check the backup pump intake and tubing for a partial blockage.\n" + next_test
+        )
+    else:
+        send_email_alert(
+            "OK Backup Pump Test PASSED",
+            f"Backup pump test completed.\nResult: PASSED\n" + details + next_test
+        )
 
 # ============================================================================
 # PUMP RECOVERY
@@ -1766,16 +2319,17 @@ def test_backup_pump():
 
 def _take_fresh_flow_reading():
     """
-    Take a fresh flow measurement while the main loop is blocked (e.g. during
-    pump recovery sleeps).  smoothed_flow_inlet is only updated by monitor_flow()
-    which cannot run while attempt_pump_recovery() holds the thread, so we do
-    a one-shot measurement here instead of reading the stale smoothed value.
+    Take a fresh flow measurement while the main loop is blocked (pump recovery
+    and pump tests). smoothed_flow_inlet is only updated by monitor_flow(), which
+    cannot run while the caller holds the thread, so this does a one-shot
+    measurement instead of reading the stale smoothed value.
+
+    Leaves counting stopped; the main loop starts the next window.
     """
     start_flow_measurement()
     time.sleep(FLOW_MEASUREMENT_DURATION + 1)
-    with _flow_lock:
-        snapshot = count_inlet
-    return snapshot / (FLOW_CALIBRATION_FACTOR * FLOW_MEASUREMENT_DURATION)
+    pulses, _, elapsed = stop_flow_measurement()
+    return pulses / (FLOW_CALIBRATION_FACTOR_INLET * max(elapsed, float(FLOW_MEASUREMENT_DURATION)))
 
 
 def attempt_pump_recovery():
@@ -1791,6 +2345,13 @@ def attempt_pump_recovery():
     global recovery_attempted, backup_pump_active
 
     recovery_attempted = True
+    if backup_pump_active:
+        # Already failed over: the main pump is parked pending inspection, so
+        # there is nothing left to cycle (and it must not be switched on next
+        # to the backup pump). monitor_flow() raises the low_flow alert on its
+        # next pass because recovery_attempted stays set.
+        logging.error("Low flow while on the backup pump - no further automatic recovery")
+        return
     logging.warning("Low flow recovery initiated - cycling main pump")
 
     for attempt in range(1, PUMP_CYCLE_MAX_ATTEMPTS + 1):
@@ -1825,7 +2386,9 @@ def attempt_pump_recovery():
     time.sleep(PUMP_CYCLE_PAUSE)
     set_backup_pump(True)
     backup_pump_active = True
-    recovery_attempted = False  # Allow one recovery attempt on the backup pump
+    # Starts the recheck clock (first main-pump recheck a full interval from now)
+    pump_test.set_failover(pump_state, True, time.time())
+    save_state()
 
     time.sleep(PUMP_RECOVERY_WAIT)
     fresh_flow = _take_fresh_flow_reading()
@@ -1872,58 +2435,52 @@ def attempt_pump_recovery():
 # STATE PERSISTENCE
 # ============================================================================
 
-def load_state():
-    """Load persistent state from file"""
-    global last_pump_test, backup_pump_active
+_saved_pump_state = None   # copy of what save_state() last wrote
 
-    try:
-        if os.path.exists(STATE_FILE):
-            with open(STATE_FILE, 'r') as f:
-                state = json.load(f)
-                last_pump_test   = state.get('last_pump_test',   time.time())
-                backup_pump_active = state.get('backup_pump_active', False)
-                if backup_pump_active:
-                    set_main_pump(False)
-                    set_backup_pump(True)
-                    logging.warning(
-                        "Reboot detected while on backup pump failover - "
-                        "main pump remains off pending manual inspection"
-                    )
-    except Exception as e:
-        logging.error(f"Failed to load state: {e}")
-        last_pump_test = time.time()
+
+def load_state():
+    """Load the pump state (failover flag, test history) from PUMP_STATE_FILE.
+
+    Called after setup_gpio(): if the system was on the backup pump, it goes
+    straight back to it instead of retrying the failed main pump.
+    """
+    global pump_state, backup_pump_active, _saved_pump_state
+
+    if os.path.exists(PUMP_STATE_FILE):
+        try:
+            with open(PUMP_STATE_FILE) as f:
+                json.load(f)
+        except (OSError, ValueError) as e:
+            logging.error(f"Pump state file {PUMP_STATE_FILE} is unreadable ({e}); starting fresh")
+
+    # A missing or unreadable file gives a fresh state: main pump, never tested
+    pump_state = pump_test.load_state(PUMP_STATE_FILE, time.time())
+    backup_pump_active = bool(pump_state.get('backup_pump_active'))
+    if backup_pump_active:
+        set_main_pump(False)
+        set_backup_pump(True)
+        logging.warning(
+            "Restart while on backup pump failover - "
+            "main pump remains off pending manual inspection"
+        )
+
+    _saved_pump_state = None      # write once per start (also converts an older file)
+    save_state()
 
 
 def save_state():
-    """Save persistent state to file (ramdisk). Also writes persistent path when active."""
+    """Write the pump state to PUMP_STATE_FILE if it changed (atomic, fsynced)."""
+    global _saved_pump_state
+
+    pump_state['backup_pump_active'] = backup_pump_active
+    if pump_state == _saved_pump_state:
+        return      # nothing new: no SD card write
+
     try:
-        state = {
-            'last_pump_test':    last_pump_test,
-            'backup_pump_active': backup_pump_active,
-            'last_save':         time.time()
-        }
-
-        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True) \
-            if os.path.dirname(STATE_FILE) else None
-
-        tmp = STATE_FILE + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(state, f)
-        os.rename(tmp, STATE_FILE)
-
-        # Write to persistent storage when backup pump is active (#3)
-        if backup_pump_active:
-            try:
-                os.makedirs(os.path.dirname(PERSISTENT_STATE_FILE), exist_ok=True)
-                tmp_p = PERSISTENT_STATE_FILE + '.tmp'
-                with open(tmp_p, 'w') as f:
-                    json.dump(state, f)
-                os.rename(tmp_p, PERSISTENT_STATE_FILE)
-            except Exception as e:
-                logging.error(f"Failed to save persistent state: {e}")
-
-    except Exception as e:
-        logging.error(f"Failed to save state: {e}")
+        pump_test.save_state(PUMP_STATE_FILE, pump_state)
+        _saved_pump_state = dict(pump_state)
+    except OSError as e:
+        logging.error(f"Failed to save pump state to {PUMP_STATE_FILE}: {e}")
 
 # ============================================================================
 # PROMETHEUS METRICS
@@ -1997,6 +2554,10 @@ def write_prometheus_metrics(temps=None, conditions=None):
                 f.write("# HELP waterflow_target_flow_lpm Target flow rate for closed-loop control (0=disabled)\n")
                 f.write("# TYPE waterflow_target_flow_lpm gauge\n")
                 f.write(f"waterflow_target_flow_lpm{{source=\"waterflow\"}} {MAIN_PUMP_TARGET_FLOW:.2f}\n")
+                f.write("# HELP waterflow_pump_at_max_duty Pump at 100% duty cycle but flow still below target\n")
+                f.write("# TYPE waterflow_pump_at_max_duty gauge\n")
+                f.write(f"waterflow_pump_at_max_duty{{source=\"waterflow\"}} "
+                        f"{1 if pump_at_max_duty_start_time is not None else 0}\n")
 
             f.write("# HELP waterflow_pump_recovery_attempted Recovery attempted for current low flow event\n")
             f.write("# TYPE waterflow_pump_recovery_attempted gauge\n")
@@ -2035,6 +2596,22 @@ def write_prometheus_metrics(temps=None, conditions=None):
             f.write("# TYPE waterflow_fan_disabled gauge\n")
             f.write(f"waterflow_fan_disabled{{source=\"waterflow\"}} {1 if DISABLE_FAN else 0}\n")
 
+            undervoltage = read_pi_undervoltage()
+            if undervoltage is not None:
+                f.write("# HELP pi_undervoltage_alarm Pi 5V supply under-voltage right now (rpi_volt in0_lcrit_alarm)\n")
+                f.write("# TYPE pi_undervoltage_alarm gauge\n")
+                f.write(f"pi_undervoltage_alarm{{source=\"waterflow\"}} {undervoltage}\n")
+
+            if _boot_reason_state is not None:
+                f.write("# HELP pi_boot_reason_total Pi boots by cause (reset register + clean-shutdown marker)\n")
+                f.write("# TYPE pi_boot_reason_total counter\n")
+                for reason in BOOT_REASONS:
+                    n = _boot_reason_state['counts'].get(reason, 0)
+                    f.write(f'pi_boot_reason_total{{reason="{reason}",source="waterflow"}} {n}\n')
+                f.write("# HELP pi_last_boot_reason Cause of the current boot (1 = this reason)\n")
+                f.write("# TYPE pi_last_boot_reason gauge\n")
+                f.write(f'pi_last_boot_reason{{reason="{_boot_reason_state["last_reason"]}",source="waterflow"}} 1\n')
+
             # Aeration
             f.write("# HELP aeration_state Aeration pump state\n")
             f.write("# TYPE aeration_state gauge\n")
@@ -2043,6 +2620,22 @@ def write_prometheus_metrics(temps=None, conditions=None):
             f.write("# HELP aeration_mode Aeration mode\n")
             f.write("# TYPE aeration_mode gauge\n")
             f.write(f'aeration_mode{{mode="{aeration_mode}",source="waterflow"}} 1\n')
+
+            f.write("# HELP waterflow_main_pump_mode Main pump low-SOC mode (0=normal, 1=reduced speed, 2=cycling)\n")
+            f.write("# TYPE waterflow_main_pump_mode gauge\n")
+            f.write(f'waterflow_main_pump_mode{{source="waterflow"}} {pump_low_soc.mode}\n')
+            f.write("# HELP waterflow_main_pump_planned_off Main pump in a planned low-SOC OFF window\n")
+            f.write("# TYPE waterflow_main_pump_planned_off gauge\n")
+            f.write(f'waterflow_main_pump_planned_off{{source="waterflow"}} {1 if main_pump_planned_off else 0}\n')
+
+            f.write("# HELP waterflow_load_shed_tier Battery load-shedding tier (0=normal, 1=reduced, 2=disabled)\n")
+            f.write("# TYPE waterflow_load_shed_tier gauge\n")
+            f.write(f'waterflow_load_shed_tier{{source="waterflow"}} {load_shed_tier}\n')
+
+            if aeration_temp_tier is not None:
+                f.write("# HELP aeration_temp_tier Aeration water-temperature tier\n")
+                f.write("# TYPE aeration_temp_tier gauge\n")
+                f.write(f'aeration_temp_tier{{tier="{aeration_temp_tier}",source="waterflow"}} 1\n')
 
             # Fan
             f.write("# HELP fan_state Ventilation fan state\n")
@@ -2140,6 +2733,21 @@ def write_prometheus_metrics(temps=None, conditions=None):
             f.write("# TYPE battery_soc_percent gauge\n")
             f.write(f"battery_soc_percent{{source=\"waterflow\"}} {battery_soc:.1f}\n")
 
+            # Backup pump test (pump_test.py): last result, if there has been a test
+            if pump_state.get('last_result') in pump_test.RESULTS:
+                f.write("# HELP waterflow_backup_pump_test_result Last backup pump test (0=pass, 1=warn, 2=fail)\n")
+                f.write("# TYPE waterflow_backup_pump_test_result gauge\n")
+                f.write(f"waterflow_backup_pump_test_result{{source=\"waterflow\"}} "
+                        f"{pump_test.RESULTS.index(pump_state['last_result'])}\n")
+                f.write("# HELP waterflow_backup_pump_test_flow_lpm Backup pump flow in its last test\n")
+                f.write("# TYPE waterflow_backup_pump_test_flow_lpm gauge\n")
+                f.write(f"waterflow_backup_pump_test_flow_lpm{{source=\"waterflow\"}} "
+                        f"{pump_state.get('last_backup_flow_lpm') or 0:.3f}\n")
+                f.write("# HELP waterflow_backup_pump_test_timestamp_seconds When the backup pump was last tested\n")
+                f.write("# TYPE waterflow_backup_pump_test_timestamp_seconds gauge\n")
+                f.write(f"waterflow_backup_pump_test_timestamp_seconds{{source=\"waterflow\"}} "
+                        f"{int(pump_state.get('last_test_ts') or 0)}\n")
+
             # Health metrics
             f.write("# HELP waterflow_monitor_healthy Monitor health status\n")
             f.write("# TYPE waterflow_monitor_healthy gauge\n")
@@ -2188,25 +2796,7 @@ def write_prometheus_metrics(temps=None, conditions=None):
         logging.error(f"Prometheus write error: {e}")
 
 
-def write_unhealthy_status():
-    """Write minimal metrics when system is failing"""
-    try:
-        with open(PROM_TEMP_FILE, 'w') as f:
-            f.write('# HELP waterflow_monitor_healthy Monitor health status\n')
-            f.write('# TYPE waterflow_monitor_healthy gauge\n')
-            f.write('waterflow_monitor_healthy{source="waterflow"} 0\n')
 
-            f.write('# HELP waterflow_consecutive_failures Consecutive failure count\n')
-            f.write('# TYPE waterflow_consecutive_failures gauge\n')
-            f.write(f'waterflow_consecutive_failures{{source="waterflow"}} {consecutive_failures}\n')
-
-            f.write('# HELP waterflow_last_update Last update timestamp\n')
-            f.write('# TYPE waterflow_last_update gauge\n')
-            f.write(f'waterflow_last_update{{source="waterflow"}} {int(time.time())}\n')
-
-        os.rename(PROM_TEMP_FILE, PROM_OUTPUT_FILE)
-    except Exception as e:
-        logging.error(f"Failed to write unhealthy status: {e}")
 
 # ============================================================================
 # STARTUP NOTIFICATION (#4)
@@ -2233,6 +2823,9 @@ def send_startup_notification():
             return ("FAIL", "no DS18B20 sensors found in /sys/bus/w1/devices/28-*")
 
         def check_bme280():
+            if not wait_for_device_access(BME280_I2C_DEVICE, BME280_PERMISSION_WAIT_SECONDS):
+                return ("WARN", f"no read/write access to {BME280_I2C_DEVICE} after "
+                                f"{BME280_PERMISSION_WAIT_SECONDS}s (is the user in the i2c group?)")
             try:
                 import smbus2 as _smbus2
                 import bme280 as _bme280
@@ -2268,12 +2861,35 @@ def send_startup_notification():
         logging.warning(f"Failed to send startup notification: {e}")
 
 # ============================================================================
+# FLOW WINDOW PROCESSING
+# ============================================================================
+
+def process_flow_window(elapsed_s):
+    """Run monitor_flow() for a finished measurement window.
+
+    monitor_flow() counts its own failures in consecutive_failures and zeroes
+    the count when it processes a reading, so the count is not reset here:
+    doing that after every call kept waterflow_monitor_healthy at 1 even when
+    every window failed.
+    """
+    global consecutive_failures
+    try:
+        monitor_flow(elapsed_s)
+    except Exception as e:     # backstop: monitor_flow handles its own errors
+        consecutive_failures += 1
+        logging.error(
+            f"Flow monitoring failed "
+            f"({consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}): {e}"
+        )
+
+
+# ============================================================================
 # MAIN LOOP
 # ============================================================================
 
 def main():
     """Main monitoring loop"""
-    global consecutive_failures
+    global _boot_reason_state
 
     print("=" * 70)
     print("   HYDROPONIC MONITORING - ENHANCED VERSION")
@@ -2302,15 +2918,23 @@ def main():
 
     setup_gpio()
     load_state()
+    _boot_reason_state = record_boot_reason()
 
     # Cache DS18B20 sensor paths at startup (#5)
     _discover_and_cache_sensors()
     print(f"Temperature sensors: {len(_ds18b20_sensor_cache)}")
     print(f"Initial battery SOC: {battery_soc:.1f}%")
+    print(f"Backup pump test: every {PUMP_TEST_CFG['test_interval_seconds'] / 86400:.0f} days, "
+          f"{_pump_test_window_text()}; last result: {pump_state.get('last_result') or 'never tested'}; "
+          f"on backup pump: {backup_pump_active}")
     print()
 
     # Load alert state
     alert_manager.load()
+    # Alert types no longer raised by this code but still present in old state files
+    for retired in ('load_shed_active',):
+        alert_manager.forget(retired)
+    sync_alert_flags()
 
     # Start hardware watchdog (#8)
     watchdog = None
@@ -2326,8 +2950,14 @@ def main():
 
     start_flow_measurement()
 
-    iteration = 0
-    last_save_time = time.time()
+    # Schedules run on the monotonic clock. Counting loop passes assumed every
+    # pass takes exactly MAIN_LOOP_INTERVAL, which stretched every interval
+    # whenever a pass ran long.
+    started = _now()
+    next_env = started + ENV_INTERVAL
+    next_prom = started + PROM_INTERVAL
+    next_minute = started + 60
+    last_save_time = started
 
     # Keep references to conditions/temps for passing to prometheus writer
     _last_conditions = None
@@ -2335,25 +2965,19 @@ def main():
 
     try:
         while True:
-            iteration += 1
-            loop_start = time.time()
+            loop_start = _now()
+
+            try:
+                apply_pending_reload()
+            except Exception as e:
+                logging.error(f"Config reload failed: {e}")
 
             # Check if flow measurement complete
-            if check_flow_measurement():
-                try:
-                    monitor_flow()
-                    consecutive_failures = 0
-                except Exception as e:
-                    consecutive_failures += 1
-                    logging.error(
-                        f"Flow monitoring failed "
-                        f"({consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}): {e}"
-                    )
-
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                        logging.critical("Multiple consecutive failures! Check sensors!")
-                        write_unhealthy_status()
-
+            flow_window_s = check_flow_measurement()
+            if flow_window_s is not None:
+                process_flow_window(flow_window_s)
+                start_flow_measurement()
+            elif not flow_measurement_active:
                 start_flow_measurement()
 
             # Run every iteration (1 second)
@@ -2362,11 +2986,17 @@ def main():
             except Exception as e:
                 logging.error(f"Aeration control failed: {e}")
 
-            # Environmental monitoring every 30 seconds
-            if iteration % 30 == 0:
+            try:
+                control_main_pump_low_soc()
+            except Exception as e:
+                logging.error(f"Main pump low-SOC control failed: {e}")
+
+            # Environmental monitoring every ENV_INTERVAL seconds
+            if loop_start >= next_env:
+                next_env = loop_start + ENV_INTERVAL
                 try:
                     conditions = read_enclosure_conditions()
-                    temps = read_all_temperatures()
+                    temps = get_temperatures()
                     _last_conditions = conditions
                     _last_temps = temps
                     control_ventilation_fan(conditions, temps)
@@ -2378,33 +3008,46 @@ def main():
                 except Exception as e:
                     logging.error(f"Environmental monitoring failed: {e}")
 
+            minute_due = loop_start >= next_minute
+            if minute_due:
+                next_minute = loop_start + 60
+
             # Daily summary check every 60 seconds
-            if iteration % 60 == 0:
+            if minute_due:
                 try:
                     check_daily_summary()
                 except Exception as e:
                     logging.error(f"Daily summary check failed: {e}")
 
-            # Write Prometheus metrics every 10 seconds
-            if iteration % 10 == 0:
+            # Write Prometheus metrics every PROM_INTERVAL seconds
+            if loop_start >= next_prom:
+                next_prom = loop_start + PROM_INTERVAL
                 write_prometheus_metrics(temps=_last_temps, conditions=_last_conditions)
 
             # Pump test check every 60 seconds
-            if iteration % 60 == 0:
-                if should_run_pump_test():
+            if minute_due:
+                try:
+                    pump_action = next_pump_test_action()
+                except Exception as e:
+                    logging.error(f"Pump test scheduling failed: {e}")
+                    pump_action = None
+                if pump_action:
                     try:
-                        test_backup_pump()
+                        run_pump_test(pump_action)
                     except Exception as e:
                         logging.error(f"Pump test failed: {e}")
+                    finally:
+                        # Drop the window that spanned the pump switching
+                        start_flow_measurement()
 
             # Save state every 10 minutes
-            if time.time() - last_save_time > 600:
+            if _now() - last_save_time > 600:
                 save_state()
                 alert_manager.save()
-                last_save_time = time.time()
+                last_save_time = _now()
 
             # Sleep remainder of interval
-            elapsed = time.time() - loop_start
+            elapsed = _now() - loop_start
             if elapsed < MAIN_LOOP_INTERVAL:
                 time.sleep(MAIN_LOOP_INTERVAL - elapsed)
 

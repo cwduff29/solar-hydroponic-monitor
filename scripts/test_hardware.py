@@ -60,7 +60,7 @@ _DEFAULT_CONFIG = {
         },
         'relay': {
             'main_pump_terminal':   'NC',
-            'backup_pump_terminal': 'NO',
+            'backup_pump_terminal': 'NC',
             'aeration_terminal':    'NO',
             'fan_terminal':         'NC',
             'active_low_board':     True,
@@ -275,7 +275,7 @@ def test_relays(config):
         ('main_pump',   get_cfg(config, 'waterflow.gpio.main_pump_relay',   22),
                         get_cfg(config, 'waterflow.relay.main_pump_terminal',   'NC')),
         ('backup_pump', get_cfg(config, 'waterflow.gpio.backup_pump_relay', 23),
-                        get_cfg(config, 'waterflow.relay.backup_pump_terminal', 'NO')),
+                        get_cfg(config, 'waterflow.relay.backup_pump_terminal', 'NC')),
         ('aeration',    get_cfg(config, 'waterflow.gpio.aeration_pump',     24),
                         get_cfg(config, 'waterflow.relay.aeration_terminal',    'NO')),
         ('fan',         get_cfg(config, 'waterflow.gpio.fan_control',       25),
@@ -391,8 +391,10 @@ def test_flow_sensors(config):
         pass
 
     calibration = get_cfg(config, 'waterflow.flow.calibration_factor', 7.5)
-    inlet_lpm  = (inlet_count[0]  / calibration) if calibration else 0
-    outlet_lpm = (outlet_count[0] / calibration) if calibration else 0
+    cal_inlet  = get_cfg(config, 'waterflow.flow.calibration_factor_inlet',  calibration)
+    cal_outlet = get_cfg(config, 'waterflow.flow.calibration_factor_outlet', calibration)
+    inlet_lpm  = (inlet_count[0]  / cal_inlet)  if cal_inlet  else 0
+    outlet_lpm = (outlet_count[0] / cal_outlet) if cal_outlet else 0
 
     if inlet_count[0] > 0:
         record(
